@@ -1,27 +1,49 @@
-
 name: Build XULIM EDITION APK
 
 on:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
+    name: Build XULIM Android APK
     runs-on: ubuntu-24.04
+    timeout-minutes: 180
 
     steps:
       - name: Checkout upload repository
         uses: actions/checkout@v4
 
-      - name: Reassemble source archive
+      - name: Check and extract source archive
         shell: bash
         run: |
-          cat xulim-source.part* > xulim-source.zip
+          set -euo pipefail
+
+          shopt -s nullglob
+          PARTS=(xulim-source.part*)
+
+          if [ ${#PARTS[@]} -eq 0 ]; then
+            echo "ERROR: Source archive parts not found!"
+            exit 1
+          fi
+
+          cat "${PARTS[@]}" > xulim-source.zip
+
+          unzip -tq xulim-source.zip
+          mkdir -p source
           unzip -q xulim-source.zip -d source
+
+          test -f source/ppsspp-master/gradlew
+          test -f source/ppsspp-master/.gitmodules
 
       - name: Restore PPSSPP submodules
         working-directory: source/ppsspp-master
         shell: bash
         run: |
+          set -euo pipefail
+
           python3 - <<'PY'
           import configparser
           import pathlib
@@ -30,6 +52,7 @@ jobs:
 
           def restore(repo):
               cfg = repo / ".gitmodules"
+
               if not cfg.exists():
                   return
 
@@ -47,6 +70,7 @@ jobs:
                   dest = repo / rel
 
                   if (dest / ".git").exists():
+                      restore(dest)
                       continue
 
                   if dest.exists():
@@ -61,64 +85,86 @@ jobs:
 
                   cmd += [url, str(dest)]
 
-                  print("Cloning:", rel, flush=True)
+                  print("Restoring:", rel, flush=True)
                   subprocess.run(cmd, check=True)
+
                   restore(dest)
 
           restore(pathlib.Path("."))
-
           PY
+
+      - name: Initialize build version
+        working-directory: source/ppsspp-master
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          git init -b main
+          git config user.name "XULIM BUILD"
+          git config user.email "build@users.noreply.github.com"
+
+          git commit --allow-empty -m "XULIM Android build"
+          git tag v1.18.1
+
+          echo "Git version:"
+          git describe --tags
 
       - name: Set up Java 17
         uses: actions/setup-java@v4
         with:
           distribution: temurin
           java-version: '17'
-          cache: gradle
 
-      - name: Fix Android version code
-        working-directory: source/ppsspp-master
-        shell: bash
-        run: |
-          python3 - <<'PY'
-          from pathlib import Path
-          import re
-
-          root = Path("android")
-
-          files = list(root.rglob("*.gradle"))
-          files += list(root.rglob("*.gradle.kts"))
-
-          found = False
-
-          for file in files:
-              text = file.read_text()
-              updated, count = re.subn(
-                  r'(\bversionCode\s+)(0)\b',
-                  r'\g<1>1',
-                  text
-              )
-
-              if count:
-                  file.write_text(updated)
-                  found = True
-                  print("Fixed:", file)
-
-          if not found:
-              print("No literal versionCode 0 found.")
-          PY
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v3
 
       - name: Build optimized Android APK
         working-directory: source/ppsspp-master
         shell: bash
         run: |
+          set -euo pipefail
+
           chmod +x gradlew
-          ./gradlew assembleNormalOptimized --stacktrace
+
+          echo "Checking Gradle version..."
+          ./gradlew --version
+
+          echo "Starting Android build..."
+
+          ./gradlew \
+            assembleNormalOptimized \
+            --no-daemon \
+            --stacktrace
+
+      - name: Verify APK output
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          APK_DIR="source/ppsspp-master/android/build/outputs/apk"
+
+          echo "Searching for APK files..."
+
+          find "$APK_DIR" -type f -name "*.apk" -print
+
+          APK_COUNT=$(find "$APK_DIR" -type f -name "*.apk" | wc -l)
+
+          if [ "$APK_COUNT" -eq 0 ]; then
+            echo "ERROR: No APK was generated!"
+            exit 1
+          fi
+
+          mkdir -p final-apk
+
+          find "$APK_DIR" -type f -name "*.apk" \
+            -exec cp {} final-apk/ \;
+
+          echo "APK verification successful."
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
         with:
           name: XULIM-EDITION-APK
-          path: source/ppsspp-master/android/build/outputs/apk/**/*.apk
+          path: final-apk/*.apk
           if-no-files-found: error
           retention-days: 7
